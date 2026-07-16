@@ -1,0 +1,121 @@
+#!/bin/bash
+#
+# less_size — сжать запись экрана через HandBrake, проверить результат,
+#             и только потом отправить оригинал в Корзину (не rm).
+#
+# Использование:
+#   less_size файл.mov [файл2.mov ...]
+#
+# Настройки можно переопределить через переменные окружения:
+#   LESS_SIZE_HEIGHT=1440   — целевая высота (1080 по умолчанию)
+#   LESS_SIZE_QUALITY=20    — x264 CRF, меньше = лучше и крупнее (22 по умолчанию)
+#   LESS_SIZE_KEEP=1        — не трогать оригинал, оставить рядом с результатом
+#
+set -uo pipefail
+
+# launchd даёт урезанный PATH — дописываем Homebrew, чтобы найти HandBrakeCLI/ffprobe
+export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+RES_H="${LESS_SIZE_HEIGHT:-1080}"
+QUALITY="${LESS_SIZE_QUALITY:-22}"
+KEEP="${LESS_SIZE_KEEP:-0}"
+FPS_CAP=30
+ENCODER="x264"
+PRESET="slow"
+QUIET_SECS=5          # файл должен «молчать» столько секунд, чтобы считаться дописанным
+RES_W=$(( RES_H * 16 / 9 ))   # потолок ширины; для узких/портретных записей ограничит высота
+
+log() { printf '%s  %s\n' "$(date '+%H:%M:%S')" "$*" >&2; }
+
+bytes() {  # человекочитаемый размер
+  awk -v b="$1" 'BEGIN{
+    split("Б КБ МБ ГБ ТБ",u," ");i=1;
+    while(b>=1024 && i<5){b/=1024;i++}
+    printf (i==1?"%d %s":"%.1f %s"), b, u[i]
+  }'
+}
+
+probe_dur() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" 2>/dev/null; }
+
+to_trash() {
+  local f="$1"
+  if [[ -x /usr/bin/trash ]]; then
+    /usr/bin/trash "$f" 2>/dev/null && return 0
+  fi
+  osascript -e "tell application \"Finder\" to delete POSIX file \"$f\"" >/dev/null 2>&1
+}
+
+wait_until_stable() {  # ждём, пока файл перестанут писать (до ~24с)
+  local f="$1" tries=0 age
+  while (( tries < 12 )); do
+    age=$(( $(date +%s) - $(stat -f %m "$f") ))
+    (( age >= QUIET_SECS )) && return 0
+    sleep 2; (( tries++ ))
+  done
+  return 0
+}
+
+process() {
+  local src="$1" dir base name out tmp
+  dir="$(cd "$(dirname "$src")" && pwd)"; base="$(basename "$src")"; name="${base%.*}"
+  src="$dir/$base"
+  out="$dir/$name.mp4"
+  tmp="$dir/.${name}.less_size.tmp.mp4"
+
+  # не перезаписываем самих себя и не трогаем чужой готовый .mp4
+  [[ "$src" == "$out" ]] && out="$dir/${name}.min.mp4"
+  if [[ -e "$out" ]]; then log "SKIP: уже существует $(basename "$out")"; return 0; fi
+
+  wait_until_stable "$src"
+
+  local dur_in; dur_in="$(probe_dur "$src")"
+  [[ -n "$dur_in" ]] || { log "SKIP: не читается как видео — $base"; return 0; }
+
+  local size_in; size_in=$(stat -f %z "$src")
+  log "→ $base   $(bytes "$size_in") · ${dur_in%.*}с"
+
+  rm -f "$tmp"
+  if ! HandBrakeCLI -i "$src" -o "$tmp" \
+        -e "$ENCODER" --encoder-preset "$PRESET" -q "$QUALITY" \
+        --pfr -r "$FPS_CAP" -Y "$RES_H" -X "$RES_W" --non-anamorphic \
+        --no-comb-detect --no-decomb \
+        -E ca_aac -B 128 -O </dev/null >/dev/null 2>&1; then
+    log "  ✗ HandBrake завершился с ошибкой — оригинал НЕ тронут"
+    rm -f "$tmp"; return 1
+  fi
+
+  # --- проверки перед тем, как что-либо удалять ---
+  [[ -s "$tmp" ]] || { log "  ✗ пустой результат — оригинал НЕ тронут"; rm -f "$tmp"; return 1; }
+
+  local dur_out; dur_out="$(probe_dur "$tmp")"
+  if [[ -z "$dur_out" ]] || ! awk -v a="$dur_in" -v b="$dur_out" \
+        'BEGIN{d=a-b; if(d<0)d=-d; tol=a*0.01; if(tol<1)tol=1; exit !(d<=tol)}'; then
+    log "  ✗ длительность разошлась (было ${dur_in%.*}с, стало ${dur_out%.*}с) — оригинал НЕ тронут"
+    rm -f "$tmp"; return 1
+  fi
+
+  local size_out; size_out=$(stat -f %z "$tmp")
+  if (( size_out >= size_in )); then
+    log "  = меньше не стало ($(bytes "$size_out")) — оставляю оригинал как есть"
+    rm -f "$tmp"; return 0
+  fi
+
+  # всё сошлось — финализируем
+  mv "$tmp" "$out"
+  local ratio; ratio=$(awk -v a="$size_in" -v b="$size_out" 'BEGIN{printf "%.1f", a/b}')
+  if [[ "$KEEP" == "1" ]]; then
+    log "  ✓ $(bytes "$size_out")  (в ${ratio}× меньше) · оригинал оставлен"
+  else
+    to_trash "$src" && log "  ✓ $(bytes "$size_out")  (в ${ratio}× меньше) · оригинал → Корзина" \
+                    || log "  ✓ $(bytes "$size_out")  (в ${ratio}× меньше) · но НЕ смог удалить оригинал"
+  fi
+  return 0
+}
+
+command -v HandBrakeCLI >/dev/null || { log "нет HandBrakeCLI (brew install handbrake)"; exit 1; }
+command -v ffprobe      >/dev/null || { log "нет ffprobe (brew install ffmpeg)"; exit 1; }
+(( $# )) || { log "использование: less_size файл.mov [...]"; exit 1; }
+
+for arg in "$@"; do
+  if [[ -f "$arg" ]]; then process "$arg"; else log "нет файла: $arg"; fi
+done
