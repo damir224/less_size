@@ -1,121 +1,134 @@
 #!/bin/bash
-#
-# less_size — сжать запись экрана через HandBrake, проверить результат,
-#             и только потом отправить оригинал в Корзину (не rm).
-#
-# Использование:
-#   less_size файл.mov [файл2.mov ...]
-#
-# Настройки можно переопределить через переменные окружения:
-#   LESS_SIZE_HEIGHT=1440   — целевая высота (1080 по умолчанию)
-#   LESS_SIZE_QUALITY=20    — x264 CRF, меньше = лучше и крупнее (22 по умолчанию)
-#   LESS_SIZE_KEEP=1        — не трогать оригинал, оставить рядом с результатом
-#
+# Локальное сжатие записей экрана. Совместимо с системным Bash 3.2.
 set -uo pipefail
+umask 077
+export PATH="${PATH:-/usr/bin:/bin}:/opt/homebrew/bin:/usr/local/bin"
+export LC_NUMERIC=C
+STATE="$HOME/Library/Application Support/less_size"
+HEIGHT=${LESS_SIZE_HEIGHT:-1080} QUALITY=${LESS_SIZE_QUALITY:-22} KEEP=${LESS_SIZE_KEEP:-0}
+WATCH=${LESS_SIZE_WATCH:-0}
 
-# launchd даёт урезанный PATH — дописываем Homebrew, чтобы найти HandBrakeCLI/ffprobe
-export PATH="/opt/homebrew/bin:/usr/local/bin:$PATH"
-
-RES_H="${LESS_SIZE_HEIGHT:-1080}"
-QUALITY="${LESS_SIZE_QUALITY:-22}"
-KEEP="${LESS_SIZE_KEEP:-0}"
-FPS_CAP=30
-ENCODER="x264"
-PRESET="slow"
-QUIET_SECS=5          # файл должен «молчать» столько секунд, чтобы считаться дописанным
-RES_W=$(( RES_H * 16 / 9 ))   # потолок ширины; для узких/портретных записей ограничит высота
-
-log() { printf '%s  %s\n' "$(date '+%H:%M:%S')" "$*" >&2; }
-
-bytes() {  # человекочитаемый размер
-  awk -v b="$1" 'BEGIN{
-    split("Б КБ МБ ГБ ТБ",u," ");i=1;
-    while(b>=1024 && i<5){b/=1024;i++}
-    printf (i==1?"%d %s":"%.1f %s"), b, u[i]
-  }'
+log() { printf '%s  %s\n' "$(date '+%F %T')" "$*" >&2; }
+usage() { printf '%s\n' 'less_size файл.mov [ещё.mov ...]' 'После проверки и сохранения MP4 оригинал отправляется в Корзину. LESS_SIZE_KEEP=1 оставляет оригинал при ручном запуске.'; }
+write_state() {
+  local t; t=$(mktemp "$STATE/.state.XXXXXXXX") || return 1
+  printf '%s\n' "$2" > "$t" && mv -f "$t" "$1" && return 0
+  rm -f "$t"; return 1
 }
-
-probe_dur() { ffprobe -v error -show_entries format=duration -of csv=p=0 "$1" 2>/dev/null; }
-
-to_trash() {
-  local f="$1"
-  if [[ -x /usr/bin/trash ]]; then
-    /usr/bin/trash "$f" 2>/dev/null && return 0
-  fi
-  osascript -e "tell application \"Finder\" to delete POSIX file \"$f\"" >/dev/null 2>&1
-}
-
-wait_until_stable() {  # ждём, пока файл перестанут писать (до ~24с)
-  local f="$1" tries=0 age
-  while (( tries < 12 )); do
-    age=$(( $(date +%s) - $(stat -f %m "$f") ))
-    (( age >= QUIET_SECS )) && return 0
-    sleep 2; (( tries++ ))
+bytes() { awk -v b="$1" 'BEGIN{split("Б КиБ МиБ ГиБ ТиБ",u); i=1; while(b>=1024 && i<5){b/=1024;i++} printf "%.1f %s",b,u[i]}'; }
+# Учитываем также замену файла по тому же пути и изменения в пределах секунды.
+snapshot() { stat -f '%d:%i:%z:%.9Fm:%.9Fc' "$1"; }
+stable_snapshot() {
+  local i s m
+  for ((i=0; i<12; i++)); do
+    s=$(snapshot "$1") || return 1
+    m=${s%:*}; m=${m##*:}; m=${m%.*}
+    if (( $(date +%s) - m >= 5 )); then printf '%s\n' "$s"; return 0; fi
+    sleep 2
   done
-  return 0
+  return 75
+}
+# Вывод: длительность и число аудиодорожек. Не допускаем пустую/N/A длительность или потерю видео.
+media_info() {
+  ffprobe -v error -show_entries 'stream=codec_type:format=duration' -of default=noprint_wrappers=1 "$1" |
+    awk -F= '$1=="duration"{d=$2} $0=="codec_type=audio"{a++} $0=="codec_type=video"{v++}
+      END{if(v!=1 || d !~ /^[0-9]+([.][0-9]+)?$/ || d+0<=0) exit 1; print d,a+0}'
+}
+same_duration() { awk -v a="$1" -v b="$2" 'BEGIN{d=a-b; if(d<0)d=-d; exit !(d<=0.5)}'; }
+to_trash() {
+  if command -v trash >/dev/null; then trash "$1"; return; fi
+  osascript - "$1" >/dev/null <<'APPLESCRIPT'
+on run args
+  set original to (POSIX file (item 1 of args)) as alias
+  tell application "Finder" to delete original
+end run
+APPLESCRIPT
+}
+# BSD flock относится к открытому дескриптору: ядро снимает замок даже после SIGKILL.
+lock_fd9() {
+  if command -v lockf >/dev/null; then lockf -s -t 0 9; else
+    /usr/bin/perl -MFcntl=:flock -e 'open(my $h, ">>&=9") or die $!; flock($h,LOCK_EX|LOCK_NB) or exit 75'
+  fi
 }
 
-process() {
-  local src="$1" dir base name out tmp
-  dir="$(cd "$(dirname "$src")" && pwd)"; base="$(basename "$src")"; name="${base%.*}"
-  src="$dir/$base"
-  out="$dir/$name.mp4"
-  tmp="$dir/.${name}.less_size.tmp.mp4"
-
-  # не перезаписываем самих себя и не трогаем чужой готовый .mp4
-  [[ "$src" == "$out" ]] && out="$dir/${name}.min.mp4"
-  if [[ -e "$out" ]]; then log "SKIP: уже существует $(basename "$out")"; return 0; fi
-
-  wait_until_stable "$src"
-
-  local dur_in; dur_in="$(probe_dur "$src")"
-  [[ -n "$dur_in" ]] || { log "SKIP: не читается как видео — $base"; return 0; }
-
-  local size_in; size_in=$(stat -f %z "$src")
-  log "→ $base   $(bytes "$size_in") · ${dur_in%.*}с"
-
-  rm -f "$tmp"
-  if ! HandBrakeCLI -i "$src" -o "$tmp" \
-        -e "$ENCODER" --encoder-preset "$PRESET" -q "$QUALITY" \
-        --pfr -r "$FPS_CAP" -Y "$RES_H" -X "$RES_W" --non-anamorphic \
-        --no-comb-detect --no-decomb \
-        -E ca_aac -B 128 -O </dev/null >/dev/null 2>&1; then
-    log "  ✗ HandBrake завершился с ошибкой — оригинал НЕ тронут"
-    rm -f "$tmp"; return 1
+process() (
+  local src=$1 dir base name out key prefix version token cached stamp info dur audio dur_out audio_out
+  local size_in size_out work='' tmp rc
+  [[ $src = /* ]] || src="$PWD/$src"
+  if [[ ! -f $src || -L $src ]]; then log "Ошибка: нет обычного входного файла — $src"; return 1; fi
+  dir=$(cd -P -- "${src%/*}/" && pwd -P) || return 1
+  base=${src##*/}; src="${dir%/}/$base"; name=${base%.*}
+  case "$base" in *.[mM][pP]4) out="${dir%/}/$name.min.mp4";; *) out="${dir%/}/$name.mp4";; esac
+  key=$(printf '%s' "$out" | shasum -a 256) || return 1
+  prefix="$STATE/jobs/${key%% *}"
+  exec 9>>"$prefix.lock" || return 1
+  lock_fd9 || { rc=$?; log "Отложено: не удалось взять блокировку для $out (код $rc)"; return "$rc"; }
+  if [[ -e $out || -L $out ]]; then log "Пропуск: путь уже занят — $out; оригинал оставлен"; return 0; fi
+  version=$(stable_snapshot "$src") || { log "Отложено: файл меняется или недоступен — $src"; return 75; }
+  # Меняем версию политики при изменении параметров кодировщика, чтобы сбросить старый кэш.
+  token="v1:$version:$HEIGHT:$QUALITY"
+  if [[ -f $prefix.no-gain && $(cat "$prefix.no-gain") == "$token" ]]; then
+    [[ $WATCH == 1 ]] || log "Пропуск: для этой версии сжатие не дало выигрыша — $src"; return 0
   fi
-
-  # --- проверки перед тем, как что-либо удалять ---
-  [[ -s "$tmp" ]] || { log "  ✗ пустой результат — оригинал НЕ тронут"; rm -f "$tmp"; return 1; }
-
-  local dur_out; dur_out="$(probe_dur "$tmp")"
-  if [[ -z "$dur_out" ]] || ! awk -v a="$dur_in" -v b="$dur_out" \
-        'BEGIN{d=a-b; if(d<0)d=-d; tol=a*0.01; if(tol<1)tol=1; exit !(d<=tol)}'; then
-    log "  ✗ длительность разошлась (было ${dur_in%.*}с, стало ${dur_out%.*}с) — оригинал НЕ тронут"
-    rm -f "$tmp"; return 1
+  if [[ $WATCH == 1 ]]; then
+    # Свои события от временной папки не должны тут же перезапускать неудачное кодирование.
+    if [[ -f $prefix.attempt ]]; then
+      cached=$(cat "$prefix.attempt"); stamp=$(stat -f %m "$prefix.attempt") || return 1
+      [[ $cached != "$token" ]] || (( $(date +%s) - stamp >= 300 )) || return 0
+    fi
+    write_state "$prefix.attempt" "$token" || return 1
   fi
-
-  local size_out; size_out=$(stat -f %z "$tmp")
+  cleanup() {
+    [[ -z $work ]] || rm -rf -- "$work"
+    # Отсчитываем паузу с конца операции, а не с начала длинного кодирования.
+    if [[ $WATCH == 1 ]]; then touch -c "$prefix.attempt"; fi
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+  info=$(media_info "$src") || { log "Ошибка: нужна одна видеодорожка и читаемая длительность — $src"; return 1; }
+  read -r dur audio <<< "$info"
+  size_in=$(stat -f %z "$src") || return 1
+  work=$(mktemp -d "$dir/.less_size.XXXXXXXX") || { log "Ошибка: не создать временную папку рядом с $src"; return 1; }
+  tmp="$work/output.mp4"
+  log "→ $src · $(bytes "$size_in") · ${dur%.*} с"
+  if ! HandBrakeCLI -i "$src" -o "$tmp" -e x264 --encoder-preset slow -q "$QUALITY" \
+      --pfr -r 30 -Y "$HEIGHT" -X "$((10#$HEIGHT * 16 / 9))" --non-anamorphic \
+      --no-comb-detect --no-decomb --all-audio -E ca_aac -B 128 -O </dev/null > /dev/null 2>"$work/encoder.log"; then
+    tail -n 4 "$work/encoder.log" >&2
+    log "Ошибка HandBrake — оригинал оставлен: $src"; return 1
+  fi
+  if [[ ! -s $tmp ]] || ! info=$(media_info "$tmp"); then log "Ошибка: MP4 не прошёл проверку — $src"; return 1; fi
+  read -r dur_out audio_out <<< "$info"
+  if [[ $audio != "$audio_out" ]] || ! same_duration "$dur" "$dur_out"; then
+    log "Ошибка: длительность $dur → $dur_out с, аудиодорожки $audio → $audio_out; оригинал оставлен: $src"; return 1
+  fi
+  if [[ $(snapshot "$src") != "$version" ]]; then log "Отложено: оригинал изменился при сжатии — $src"; return 75; fi
+  size_out=$(stat -f %z "$tmp") || return 1
   if (( size_out >= size_in )); then
-    log "  = меньше не стало ($(bytes "$size_out")) — оставляю оригинал как есть"
-    rm -f "$tmp"; return 0
+    write_state "$prefix.no-gain" "$token" || return 1
+    log "Меньше не стало — оригинал оставлен: $src"; return 0
   fi
-
-  # всё сошлось — финализируем
-  mv "$tmp" "$out"
-  local ratio; ratio=$(awk -v a="$size_in" -v b="$size_out" 'BEGIN{printf "%.1f", a/b}')
-  if [[ "$KEEP" == "1" ]]; then
-    log "  ✓ $(bytes "$size_out")  (в ${ratio}× меньше) · оригинал оставлен"
+  # link(2) на том же томе атомарно публикует именно проверенный inode и не заменяет чужой файл.
+  if ! link "$tmp" "$out" || [[ -L $out || ! -s $out || ! $out -ef $tmp ]]; then
+    log "Ошибка сохранения $out — оригинал оставлен: $src"; return 1
+  fi
+  if [[ $(snapshot "$src") != "$version" ]]; then log "Оригинал изменился перед завершением: $src; проверьте копию $out"; return 75; fi
+  if [[ $KEEP == 1 ]]; then
+    log "✓ $out: $(bytes "$size_out") вместо $(bytes "$size_in"); оригинал оставлен: $src"
+  elif to_trash "$src"; then
+    log "✓ $out: $(bytes "$size_out") вместо $(bytes "$size_in"); оригинал → Корзина: $base"
   else
-    to_trash "$src" && log "  ✓ $(bytes "$size_out")  (в ${ratio}× меньше) · оригинал → Корзина" \
-                    || log "  ✓ $(bytes "$size_out")  (в ${ratio}× меньше) · но НЕ смог удалить оригинал"
+    log "MP4 готов: $out; не удалось перенести оригинал в Корзину: $src"; return 1
   fi
-  return 0
-}
+)
 
-command -v HandBrakeCLI >/dev/null || { log "нет HandBrakeCLI (brew install handbrake)"; exit 1; }
-command -v ffprobe      >/dev/null || { log "нет ffprobe (brew install ffmpeg)"; exit 1; }
-(( $# )) || { log "использование: less_size файл.mov [...]"; exit 1; }
-
-for arg in "$@"; do
-  if [[ -f "$arg" ]]; then process "$arg"; else log "нет файла: $arg"; fi
-done
+if (( $# == 1 )); then case $1 in -h|--help) usage; exit;; esac; fi
+(( $# )) || { usage >&2; exit 2; }
+if [[ ! $HEIGHT =~ ^[1-9][0-9]{0,3}$ || ! $QUALITY =~ ^[0-9]{1,2}$ || ! $KEEP =~ ^[01]$ ]] || (( 10#$QUALITY > 51 )); then
+  log 'Проверьте LESS_SIZE_HEIGHT (1–9999), LESS_SIZE_QUALITY (0–51) и LESS_SIZE_KEEP (0 или 1)'; exit 2
+fi
+for cmd in HandBrakeCLI ffprobe; do command -v "$cmd" >/dev/null || { log "Не найден $cmd (brew install handbrake ffmpeg)"; exit 1; }; done
+mkdir -p "$STATE/jobs" || exit 1
+rc=0
+for arg in "$@"; do process "$arg" || rc=$?; done
+exit "$rc"

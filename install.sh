@@ -1,74 +1,65 @@
 #!/bin/bash
-#
-# less_size — установка автосжатия записей экрана.
-#
-# Что делает:
-#   • ставит рабочие копии скриптов в ~/.local/bin (вне защиты TCC — иначе
-#     фоновый агент launchd не сможет их запустить из ~/Documents и т.п.);
-#   • ставит LaunchAgent, который следит за ~/Recordings и сжимает новые записи;
-#   • перенаправляет запись экрана (Cmd+Shift+5) в ~/Recordings.
-#
-# Всё обратимо: ./uninstall.sh
-#
-set -e
-
-HERE="$(cd "$(dirname "$0")" && pwd)"
-BIN="$HOME/.local/bin"
-REC="$HOME/Recordings"
-LABEL="com.user.less_size"
-PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-
-# --- зависимости ---
-missing=""
-command -v HandBrakeCLI >/dev/null || missing="$missing handbrake"
-command -v ffprobe      >/dev/null || missing="$missing ffmpeg"
-if [ -n "$missing" ]; then
-  echo "✗ Не хватает зависимостей:$missing"
-  echo "  Установи их и повтори:"
-  echo "      brew install$missing"
-  command -v brew >/dev/null || echo "  (сначала поставь Homebrew: https://brew.sh)"
-  exit 1
+set -eu
+umask 077
+export PATH="${PATH:-/usr/bin:/bin}:/opt/homebrew/bin:/usr/local/bin"
+HERE=$(cd -- "$(dirname -- "$0")" && pwd)
+BIN="$HOME/.local/bin" REC="$HOME/Recordings" STATE="$HOME/Library/Application Support/less_size" LOGS="$HOME/Library/Logs/less_size"
+LABEL=com.user.less_size; DOMAIN="gui/$(id -u)"; AGENTS="$HOME/Library/LaunchAgents"; PLIST="$AGENTS/$LABEL.plist"
+usage() { printf '%s\n' './install.sh [--auto | --manual]' '--manual: только CLI, настройки macOS не меняются.' 'Без аргументов или --auto: агент и общая папка для снимков и записей → ~/Recordings.' 'После проверки и сохранения MP4 оригинал отправляется в Корзину.'; }
+mode='' legacy_trash=0
+for arg in "$@"; do
+  case $arg in
+    --manual|--auto) [[ -z $mode ]] || { usage >&2; exit 2; }; mode=${arg#--};;
+    --trash-originals) legacy_trash=1;; # Совместимость с предыдущей версией.
+    -h|--help) usage; exit;; *) usage >&2; exit 2;;
+  esac
+done
+mode=${mode:-auto}
+[[ $mode == auto || $legacy_trash == 0 ]] || { usage >&2; exit 2; }
+if [[ $mode == manual && -e $PLIST ]]; then
+  echo 'Уже установлен агент. Для обновления: ./install.sh --auto. Для перехода на ручной режим сначала выполните ./uninstall.sh.' >&2; exit 1
 fi
+for cmd in HandBrakeCLI ffprobe; do command -v "$cmd" >/dev/null || { echo "Нет $cmd: brew install handbrake ffmpeg" >&2; exit 1; }; done
+mkdir -p "$BIN"
+install -m 755 "$HERE/less_size" "$BIN/less_size"
+if [[ $mode == manual ]]; then printf 'Установлен %s/less_size. Агент и настройки macOS не изменялись.\n' "$BIN"; exit 0; fi
 
-# --- рабочие копии скриптов ---
-mkdir -p "$BIN" "$REC"
-install -m 755 "$HERE/less_size"           "$BIN/less_size"
+mkdir -p "$REC" "$STATE" "$LOGS" "$AGENTS"
 install -m 755 "$HERE/watch_recordings.sh" "$BIN/watch_recordings.sh"
+tmp=$(mktemp "$AGENTS/.$LABEL.XXXXXXXX"); backup_tmp=''
+trap 'rm -f -- "$tmp"; [[ -z $backup_tmp ]] || rm -f -- "$backup_tmp"' EXIT
+# plutil экранирует пути, в том числе имена с & и пробелами.
+plutil -create xml1 "$tmp"
+plutil -insert Label -string "$LABEL" "$tmp"
+plutil -insert ProgramArguments -xml '<array/>' "$tmp"
+plutil -insert ProgramArguments.0 -string "$BIN/watch_recordings.sh" "$tmp"
+plutil -insert RunAtLoad -bool YES "$tmp"
+plutil -insert WatchPaths -xml '<array/>' "$tmp"
+plutil -insert WatchPaths.0 -string "$REC" "$tmp"
+# WatchPaths может пропустить событие, например пока кодируется другая запись.
+plutil -insert StartInterval -integer 120 "$tmp"
+plutil -insert EnvironmentVariables -xml '<dict/>' "$tmp"
+plutil -insert EnvironmentVariables.LESS_SIZE_KEEP -string 0 "$tmp"
+plutil -insert StandardOutPath -string "$LOGS/agent.log" "$tmp"
+plutil -insert StandardErrorPath -string "$LOGS/agent.log" "$tmp"
+plutil -lint -s "$tmp"
+if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then launchctl bootout "$DOMAIN/$LABEL"; fi
+mv -f "$tmp" "$PLIST"
+launchctl bootstrap "$DOMAIN" "$PLIST"
 
-# --- LaunchAgent (генерируем под текущего пользователя) ---
-mkdir -p "$HOME/Library/LaunchAgents"
-cat > "$PLIST" <<PLIST
-<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-	<key>Label</key>
-	<string>$LABEL</string>
-	<key>ProgramArguments</key>
-	<array>
-		<string>$BIN/watch_recordings.sh</string>
-	</array>
-	<key>WatchPaths</key>
-	<array>
-		<string>$REC</string>
-	</array>
-	<key>StandardOutPath</key>
-	<string>$REC/.less_size.log</string>
-	<key>StandardErrorPath</key>
-	<string>$REC/.less_size.log</string>
-</dict>
-</plist>
-PLIST
-
-launchctl unload "$PLIST" 2>/dev/null || true
-launchctl load "$PLIST"
-
-# --- запись экрана → ~/Recordings ---
-defaults write com.apple.screencapture location "$REC"
-killall SystemUIServer 2>/dev/null || true
-
-echo "✓ Готово."
-echo "  • Cmd+Shift+5 теперь пишет в ~/Recordings"
-echo "  • новые записи сжимаются сами (1080p), оригинал → Корзина"
-echo "  • рабочие скрипты: ~/.local/bin/  ·  лог: ~/Recordings/.less_size.log"
-echo "  Откатить: ./uninstall.sh"
+backup="$STATE/capture-location.before"
+if [[ ! -e $backup ]]; then
+  # Сохраняем и отсутствие ключа. При обновлении старой версии прежний путь неизвестен:
+  # если сейчас уже стоит ~/Recordings, при удалении оставляем его как есть.
+  if prev=$(defaults read com.apple.screencapture location 2>/dev/null); then before="set:$prev"; else before=unset; fi
+  backup_tmp=$(mktemp "$STATE/.capture.XXXXXXXX")
+  printf '%s\n' "$before" > "$backup_tmp"; mv "$backup_tmp" "$backup"; backup_tmp=''
+  if [[ $before != "set:$REC" ]]; then
+    if ! defaults write com.apple.screencapture location -string "$REC"; then
+      rm -f "$backup"; echo 'Агент установлен, но изменить папку снимков и записей не удалось.' >&2; exit 1
+    fi
+    killall SystemUIServer 2>/dev/null || true
+  fi
+fi
+printf 'Агент следит за %s. Текущая папка снимков и записей: %s\n' "$REC" "$(defaults read com.apple.screencapture location 2>/dev/null || echo 'по умолчанию')"
+echo 'После успешного сжатия и сохранения MP4 оригинал перемещается в Корзину.'
