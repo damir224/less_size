@@ -1,0 +1,776 @@
+diff --git a/macOS/LessSize/Services/FolderWatcher.swift b/macOS/LessSize/Services/FolderWatcher.swift
+--- a/macOS/LessSize/Services/FolderWatcher.swift
++++ b/macOS/LessSize/Services/FolderWatcher.swift
+@@ -182,3 +182,50 @@
+         init(_ receive: @escaping () -> Void) { self.receive = receive }
+     }
+ }
++
++extension FolderWatcher {
++    /// T025 contract. The owner supplies ticks and serializes calls. No adapter starts here.
++    /// T023 records the first boundary in its enable transaction after folder checks.
++    final class SelectiveDiscovery {
++        struct Boundary: Codable, Equatable {
++            let id: UUID
++            let folderID: UUID
++            let excludedIdentities: Set<String>
++        }
++        enum Disposition: Equatable {
++            case excluded, unstable, queued, alreadyQueued, ownResult, restoredSource, ignored
++        }
++        struct Diagnosis: Equatable {
++            let source: URL
++            let version: SourceVersion?
++            let disposition: Disposition
++        }
++        struct Report {
++            let boundaryID: UUID
++            let diagnoses: [Diagnosis]
++            let nextReconciliation: Date
++        }
++
++        init(store: Store, folderID: UUID, root: URL, inspector: SourceInspector,
++             now: @escaping () -> Date) {}
++
++        /// Capture root identities at the commit boundary, including files that are still growing.
++        /// An existing folder boundary must remain unchanged. Any uncertain capture must throw.
++        static func recordInitialBoundary(folderID: UUID, root: URL, inspector: SourceInspector,
++                                          in tx: Store.Transaction) throws -> Boundary {
++            throw ServiceError.disabled
++        }
++
++        static func boundary(folderID: UUID, in tx: Store.Transaction) throws -> Boundary? {
++            throw ServiceError.disabled
++        }
++
++        /// Reconcile the whole root and persist automatic admission through JobQueue.Unified.
++        /// observing=false prohibits scans and admission. Pause prohibits execution, not discovery.
++        /// Return copy diagnoses only after content checks against durable publication evidence.
++        /// Return a deadline that preserves five-second stability and the SC-004 queue deadline.
++        func reconcile(observing: Bool = true) throws -> Report {
++            throw ServiceError.disabled
++        }
++    }
++}
+diff --git a/macOS/LessSizeTests/SelectiveDiscoveryTests.swift b/macOS/LessSizeTests/SelectiveDiscoveryTests.swift
+new file mode 100644
+--- /dev/null
++++ b/macOS/LessSizeTests/SelectiveDiscoveryTests.swift
+@@ -0,0 +1,527 @@
++import Darwin
++import Foundation
++import XCTest
++@testable import LessSize
++
++// T022: synchronous, isolated service tests. No FSEvents, process, encoder, or registration starts.
++// T025 implements FolderWatcher.SelectiveDiscovery before the owner supplies its ticks.
++// SC-004 assertions concern virtual deadlines. T048 measures elapsed time and client updates.
++private typealias Selective = FolderWatcher.SelectiveDiscovery
++private enum DiscoveryFault: Error { case enableRejected }
++
++private final class SelectiveFixture {
++    let env: TestEnvironment
++    let root: URL
++    let database: URL
++    let folderID = UUID()
++    let store: Store
++    var now = Date(timeIntervalSince1970: 10_000)
++    var reads = 0
++    var writerChecks = 0
++    var writer: SourceInspector.WriterState = .closed
++    lazy var inspector = SourceInspector(quietWindow: 5, writerState: { [unowned self] _ in
++        writerChecks += 1
++        return writer
++    }, readChunk: { [unowned self] fd, buffer in
++        reads += 1
++        return Darwin.read(fd, buffer.baseAddress, buffer.count)
++    })
++
++    init() throws {
++        env = try TestEnvironment()
++        root = try env.file("videos")
++        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
++        database = try env.file("discovery.sqlite")
++        store = try Store(url: database)
++    }
++
++    func add(_ name: String, seed: String, old: Bool = false) throws -> URL {
++        let url = try env.file("videos/" + name)
++        try env.write(Data((seed + String(repeating: "x", count: 128)).utf8), to: url)
++        if old {
++            try FileManager.default.setAttributes([.creationDate: Date(timeIntervalSince1970: 1),
++                                                   .modificationDate: Date(timeIntervalSince1970: 2)],
++                                                  ofItemAtPath: url.path)
++        }
++        return url
++    }
++
++    func version(_ url: URL) throws -> SourceVersion {
++        try XCTUnwrap(inspector.version(url, in: root))
++    }
++
++    func service(store: Store? = nil) -> Selective {
++        Selective(store: store ?? self.store, folderID: folderID, root: root,
++                  inspector: inspector, now: { [unowned self] in now })
++    }
++
++    @discardableResult
++    func boundary() throws -> Selective.Boundary {
++        try store.transaction {
++            try Selective.recordInitialBoundary(folderID: folderID, root: root, inspector: inspector, in: $0)
++        }
++    }
++
++    func jobs() throws -> [JobQueue.Unified.Attempt] {
++        try store.transaction { try JobQueue.Unified.attempts(in: $0) }
++    }
++
++    func ready(_ service: Selective) throws -> Selective.Report {
++        _ = try service.reconcile()
++        now.addTimeInterval(5)
++        return try service.reconcile()
++    }
++
++    func diagnose(_ report: Selective.Report, _ url: URL,
++                  _ disposition: Selective.Disposition, file: StaticString = #filePath, line: UInt = #line) {
++        XCTAssertEqual(report.diagnoses.filter { $0.source == url }.map(\.disposition),
++                       [disposition], file: file, line: line)
++    }
++
++    // The real publisher persists the source/result relationship. The media operations are injected.
++    func publishSynthetic() throws -> (URL, URL) {
++        let source = try add("known.m4v", seed: "publication-input")
++        let capture = SourceInspector(quietWindow: 0, writerState: { _ in .closed })
++        let version = try XCTUnwrap(capture.version(source, in: root))
++        let probe = MediaProbeResult(readable: true, container: "mp4", videoTracks: 1, audioTracks: 0, duration: 3)
++        let pipeline = MediaPipeline(folder: root, inspector: capture, probe: { _ in probe },
++                                     write: { [env] _, target in try env.write(Data("small-result".utf8), to: target) },
++                                     availableBytes: { _ in Int64.max })
++        let media = try pipeline.prepare(source: source, version: version)
++        _ = try SafePublisher(store: store, folder: root, inspector: capture,
++                              keepOriginals: { true }).publish(media)
++        return (source, media.destination)
++    }
++}
++
++final class SelectiveDiscoveryTests: XCTestCase {
++    // Missing production behavior must fail an assertion, not compilation or an expected-failure marker.
++    private func exercise(_ body: (SelectiveFixture) throws -> Void,
++                          file: StaticString = #filePath, line: UInt = #line) throws {
++        let f = try SelectiveFixture()
++        defer { try? f.env.cleanup() }
++        XCTAssertTrue(LessSizeApp.isRunningTests, file: file, line: line)
++        do { try body(f) }
++        catch ServiceError.disabled {
++            XCTFail("T025 SelectiveDiscovery is disabled; implement the tested service contract", file: file, line: line)
++        }
++        XCTAssertTrue(f.env.processes.calls.isEmpty, file: file, line: line)
++        XCTAssertTrue(f.env.systemCalls.isEmpty, file: file, line: line)
++    }
++
++    func testSC002TwoBeforeOneAfterForEachFormatWithOldDatesAndRestart() throws {
++        try exercise { f in
++            var excluded: [URL] = []
++            for ext in ["MOV", "mp4", "M4V"] {
++                excluded.append(try f.add("A.\(ext)", seed: "A-\(ext)", old: true))
++                excluded.append(try f.add("B.\(ext)", seed: "B-\(ext)", old: true))
++            }
++            let boundary = try f.boundary()
++            let originals = try excluded.map { try f.env.read($0) }
++            let arrivals = try ["mov", "MP4", "m4v"].map { try f.add("C.\($0)", seed: "C-\($0)", old: true) }
++            let reopened = try Store(url: f.database)
++            let service = f.service(store: reopened)
++            let report = try f.ready(service)
++            XCTAssertEqual(report.boundaryID, boundary.id)
++            for url in excluded { f.diagnose(report, url, .excluded) }
++            XCTAssertEqual(Set(try f.jobs().map(\.sourceIdentity.path)), Set(arrivals))
++            XCTAssertTrue(try f.jobs().allSatisfy { $0.origin == .automatic && $0.folderID == f.folderID })
++            for _ in 0..<10 { _ = try service.reconcile() }
++            XCTAssertEqual(try f.jobs().count, 3)
++            XCTAssertEqual(try excluded.map { try f.env.read($0) }, originals)
++        }
++    }
++
++    func testBoundaryIncludesArrivalDuringFolderCheckAndGrowingBaselineStaysExcluded() throws {
++        try exercise { f in
++            let a = try f.add("A.mov", seed: "baseline-A")
++            _ = try f.inspector.version(a, in: f.root) // A folder check is not the boundary.
++            let duringCheck = try f.add("B.mp4", seed: "arrival-during-check")
++            f.writer = .writing
++            let boundary = try f.boundary()
++            XCTAssertEqual(boundary.excludedIdentities, Set(try [a, duringCheck].map { try f.version($0).identity }))
++            try f.env.check(duringCheck)
++            let handle = try FileHandle(forWritingTo: duringCheck)
++            try handle.seekToEnd()
++            try handle.write(contentsOf: Data("growth-after-enable".utf8))
++            try handle.close()
++            f.writer = .closed
++            let report = try f.ready(f.service())
++            f.diagnose(report, duringCheck, .excluded)
++            XCTAssertTrue(try f.jobs().isEmpty)
++        }
++    }
++
++    func testFailedEnableRollsBackBoundaryAndRetryExcludesInterveningArrival() throws {
++        try exercise { f in
++            _ = try f.add("A.mov", seed: "first")
++            do {
++                try f.store.transaction { tx in
++                    _ = try Selective.recordInitialBoundary(folderID: f.folderID, root: f.root, inspector: f.inspector, in: tx)
++                    throw DiscoveryFault.enableRejected
++                }
++                XCTFail("Rejected enable must roll back")
++            } catch DiscoveryFault.enableRejected {}
++            XCTAssertNil(try f.store.transaction { try Selective.boundary(folderID: f.folderID, in: $0) })
++            let b = try f.add("B.m4v", seed: "arrival-before-retry")
++            let boundary = try f.boundary()
++            XCTAssertTrue(boundary.excludedIdentities.contains(try f.version(b).identity))
++            _ = try f.ready(f.service())
++            XCTAssertTrue(try f.jobs().isEmpty)
++        }
++    }
++
++    func testRenameDoesNotTurnExcludedIdentityIntoArrival() throws {
++        try exercise { f in
++            let source = try f.add("archive.mov", seed: "excluded-rename")
++            let identity = try f.version(source).identity
++            _ = try f.boundary()
++            let renamed = f.root.appendingPathComponent("new-name.MOV")
++            try FileManager.default.moveItem(at: source, to: renamed)
++            XCTAssertEqual(try f.version(renamed).identity, identity)
++            let report = try f.ready(f.service())
++            f.diagnose(report, renamed, .excluded)
++            XCTAssertTrue(try f.jobs().isEmpty)
++        }
++    }
++
++    func testReplacementAtExcludedPathIsNewIdentityAndContentIsDistinct() throws {
++        try exercise { f in
++            let old = try f.add("same.mov", seed: "old-content")
++            let oldVersion = try f.version(old)
++            _ = try f.boundary()
++            try FileManager.default.moveItem(at: old, to: f.root.appendingPathComponent("saved.mov"))
++            let replacement = try f.add("same.mov", seed: "new-content")
++            XCTAssertNotEqual(try f.version(replacement).identity, oldVersion.identity)
++            XCTAssertNotEqual(try f.version(replacement).fingerprint, oldVersion.fingerprint)
++            _ = try f.ready(f.service())
++            XCTAssertEqual(try f.jobs().map(\.sourceIdentity.path), [replacement])
++        }
++    }
++
++    func testRootOnlyIgnoresLinksSubfoldersAndUnsupportedFiles() throws {
++        try exercise { f in
++            _ = try f.boundary()
++            let direct = try f.add("direct.mp4", seed: "positive-root")
++            let nested = f.root.appendingPathComponent("nested")
++            try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
++            try f.env.write(Data("nested-only".utf8), to: nested.appendingPathComponent("child.mov"))
++            let link = f.root.appendingPathComponent("link.m4v")
++            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: direct)
++            defer { try? FileManager.default.removeItem(at: link) }
++            _ = try f.add("image.png", seed: "unsupported")
++            _ = try f.ready(f.service())
++            XCTAssertEqual(try f.jobs().map(\.sourceIdentity.path), [direct])
++        }
++    }
++
++    func testGrowthRestartsFiveSecondStabilityAndDoesNotQueueEarly() throws {
++        try exercise { f in
++            _ = try f.boundary()
++            let file = try f.add("growing.mov", seed: "growing-input")
++            let service = f.service()
++            _ = try service.reconcile()
++            f.now.addTimeInterval(4.999)
++            _ = try service.reconcile()
++            XCTAssertTrue(try f.jobs().isEmpty)
++            try f.env.check(file)
++            let handle = try FileHandle(forWritingTo: file)
++            try handle.seekToEnd()
++            try handle.write(contentsOf: Data("continued-writing".utf8))
++            try handle.close()
++            _ = try service.reconcile()
++            f.now.addTimeInterval(4.999)
++            _ = try service.reconcile()
++            XCTAssertTrue(try f.jobs().isEmpty)
++            f.now.addTimeInterval(0.002)
++            _ = try service.reconcile()
++            XCTAssertEqual(try f.jobs().map(\.sourceFingerprint.byteCount), [try f.version(file).byteCount])
++        }
++    }
++
++    func testLostFSEventsUseReportedDeadlinesAndQueueWithinTenSecondsOfStability() throws {
++        try exercise { f in
++            _ = try f.boundary()
++            let service = f.service()
++            let initial = try service.reconcile()
++            let arrivedAt = f.now
++            let incoming = try f.add("missed.m4v", seed: "no-event-delivery")
++            var report = initial
++            for _ in 0..<8 where try f.jobs().isEmpty {
++                XCTAssertGreaterThan(report.nextReconciliation, f.now)
++                XCTAssertLessThanOrEqual(report.nextReconciliation, arrivedAt.addingTimeInterval(15))
++                f.now = report.nextReconciliation
++                report = try service.reconcile()
++            }
++            XCTAssertEqual(try f.jobs().map(\.sourceIdentity.path), [incoming])
++            XCTAssertLessThanOrEqual(f.now.timeIntervalSince(arrivedAt), 15)
++            XCTAssertTrue(f.env.events.emitted.isEmpty)
++        }
++    }
++
++    func testRepeatedUnchangedScansDoNotHashAgainOrDuplicateQueue() throws {
++        try exercise { f in
++            _ = try f.boundary()
++            let incoming = try f.add("once.mov", seed: "one-hash")
++            let service = f.service()
++            _ = try f.ready(service)
++            let reads = f.reads
++            XCTAssertGreaterThan(reads, 0)
++            for _ in 0..<10 {
++                f.now.addTimeInterval(10)
++                _ = try service.reconcile()
++            }
++            XCTAssertEqual(f.reads, reads)
++            XCTAssertEqual(try f.jobs().map(\.sourceIdentity.path), [incoming])
++        }
++    }
++
++    func testSC003TwentyDistinctArrivalsAcrossPauseAndUnavailableOwner() throws {
++        try exercise { f in
++            let archive = try f.add("archive.mov", seed: "never-new")
++            let boundary = try f.boundary()
++            try f.store.transaction { try JobQueue.Unified.setPaused(true, folderID: f.folderID, in: $0) }
++            var service: Selective? = f.service()
++            var arrivals: [URL] = []
++            for n in 0..<10 { arrivals.append(try f.add("pause-\(n).MOV", seed: "pause-\(n)", old: true)) }
++            _ = try f.ready(try XCTUnwrap(service))
++            XCTAssertEqual(try f.jobs().count, 10)
++            XCTAssertNil(try f.store.transaction {
++                try JobQueue.Unified.startNext(in: $0, admission: .init(permits: { _ in true }))
++            })
++            service = nil // No owner runs while the next ten arrivals enter the folder.
++            for n in 10..<20 { arrivals.append(try f.add("offline-\(n).m4v", seed: "offline-\(n)", old: true)) }
++            f.inspector.reset()
++            let reopened = try Store(url: f.database)
++            service = f.service(store: reopened)
++            XCTAssertTrue(try reopened.transaction { try JobQueue.Unified.isPaused(folderID: f.folderID, in: $0) })
++            XCTAssertNil(try reopened.transaction {
++                try JobQueue.Unified.startNext(in: $0, admission: .init(permits: { _ in true }))
++            })
++            let report = try f.ready(try XCTUnwrap(service))
++            XCTAssertEqual(report.boundaryID, boundary.id)
++            f.diagnose(report, archive, .excluded)
++            XCTAssertEqual(Set(try f.jobs().map(\.sourceIdentity.path)), Set(arrivals))
++            XCTAssertEqual(Set(try f.jobs().map { $0.sourceFingerprint.fingerprint }).count, 20)
++            try reopened.transaction { try JobQueue.Unified.setPaused(false, folderID: f.folderID, in: $0) }
++            var selected: Set<UUID> = []
++            for _ in 0..<20 {
++                try reopened.transaction { tx in
++                    let job = try XCTUnwrap(JobQueue.Unified.startNext(in: tx, admission: .init(permits: { _ in true })))
++                    selected.insert(job.jobID)
++                    try JobQueue.Unified.transition(job.jobID, to: .interrupted,
++                        reason: .init(code: "TEST_STOP", message: "Synthetic executor stopped", retryable: true), in: tx)
++                }
++            }
++            XCTAssertEqual(selected.count, 20)
++        }
++    }
++
++    func testDisabledObservationDoesNotScanAndExplicitCatchUpKeepsBoundary() throws {
++        try exercise { f in
++            _ = try f.add("archive.mp4", seed: "disabled-archive")
++            let boundary = try f.boundary()
++            let incoming = try f.add("disabled.mov", seed: "distinct-disabled-arrival")
++            let service = f.service()
++            let reads = f.reads, checks = f.writerChecks
++            _ = try service.reconcile(observing: false)
++            f.now.addTimeInterval(1000)
++            _ = try service.reconcile(observing: false)
++            XCTAssertEqual(f.reads, reads)
++            XCTAssertEqual(f.writerChecks, checks)
++            XCTAssertTrue(try f.jobs().isEmpty)
++            let report = try f.ready(service) // T023 supplies the explicit enable decision.
++            XCTAssertEqual(report.boundaryID, boundary.id)
++            XCTAssertEqual(try f.jobs().map(\.sourceIdentity.path), [incoming])
++        }
++    }
++
++    func testReturningToKnownFolderRestoresItsBoundaryAndFindsDistinctArrival() throws {
++        try exercise { f in
++            let archive = try f.add("A.mov", seed: "folder-A-archive")
++            let original = try f.boundary()
++            let other = try f.env.file("other")
++            try FileManager.default.createDirectory(at: other, withIntermediateDirectories: false)
++            let otherID = UUID()
++            let otherBoundary = try f.store.transaction {
++                try Selective.recordInitialBoundary(folderID: otherID, root: other, inspector: f.inspector, in: $0)
++            }
++            XCTAssertNotEqual(otherBoundary.id, original.id)
++            let incoming = try f.add("return.MP4", seed: "folder-A-return")
++            let restored = try f.boundary()
++            XCTAssertEqual(restored, original)
++            let report = try f.ready(f.service(store: Store(url: f.database)))
++            f.diagnose(report, archive, .excluded)
++            XCTAssertEqual(report.boundaryID, original.id)
++            XCTAssertEqual(try f.jobs().map(\.sourceIdentity.path), [incoming])
++        }
++    }
++
++    func testSC004RecoveryOfThousandDistinctFilesHasDeadlineAtMostThirtySeconds() throws {
++        try exercise { f in
++            let boundary = try f.boundary()
++            var arrivals: Set<URL> = []
++            for n in 0..<1000 { arrivals.insert(try f.add("recovery-\(n).mov", seed: "unique-recovery-\(n)")) }
++            let restoredAt = f.now
++            let service = f.service(store: try Store(url: f.database))
++            var report = try service.reconcile()
++            for _ in 0..<8 where try f.jobs().count < 1000 {
++                XCTAssertGreaterThan(report.nextReconciliation, f.now)
++                XCTAssertLessThanOrEqual(report.nextReconciliation, restoredAt.addingTimeInterval(30))
++                f.now = report.nextReconciliation
++                report = try service.reconcile()
++            }
++            XCTAssertEqual(report.boundaryID, boundary.id)
++            XCTAssertEqual(Set(try f.jobs().map(\.sourceIdentity.path)), arrivals)
++            XCTAssertEqual(try f.jobs().count, 1000)
++            XCTAssertLessThanOrEqual(f.now.timeIntervalSince(restoredAt), 30)
++        }
++    }
++
++    func testSC004DiscoveryDeadlineDoesNotWaitForAnActiveJob() throws {
++        try exercise { f in
++            _ = try f.boundary()
++            let active = try f.env.file("manual-active.mov")
++            try f.env.write(Data("active-manual-job".utf8), to: active)
++            let activeVersion = try XCTUnwrap(f.inspector.version(active, in: f.env.root))
++            let activeJob = try f.store.transaction { tx in
++                let job = try JobQueue.Unified.admit(
++                    source: .init(volumeID: "synthetic-volume", fileID: activeVersion.identity, path: active),
++                    fingerprint: activeVersion, in: tx)
++                XCTAssertEqual(try JobQueue.Unified.startNext(in: tx)?.jobID, job.jobID)
++                try JobQueue.Unified.transition(job.jobID, to: .encoding, in: tx)
++                return job
++            }
++            let incoming = try f.add("during-job.m4v", seed: "distinct-during-active-job")
++            let restoredAt = f.now
++            let service = f.service()
++            var report = try service.reconcile()
++            for _ in 0..<8 where try !f.jobs().contains(where: { $0.sourceIdentity.path == incoming }) {
++                XCTAssertGreaterThan(report.nextReconciliation, f.now)
++                XCTAssertLessThanOrEqual(report.nextReconciliation, restoredAt.addingTimeInterval(15))
++                f.now = report.nextReconciliation
++                report = try service.reconcile()
++            }
++            let jobs = try f.jobs()
++            XCTAssertEqual(jobs.first { $0.jobID == activeJob.jobID }?.state, .encoding)
++            XCTAssertEqual(jobs.filter { $0.sourceIdentity.path == incoming }.count, 1)
++            XCTAssertEqual(jobs.first { $0.sourceIdentity.path == incoming }?.state, .queued)
++            XCTAssertLessThanOrEqual(f.now.timeIntervalSince(restoredAt), 15)
++        }
++    }
++
++    func testKnownCopiesHavePositiveDiscoveryDiagnosisBeforeNoNewJobsIsAsserted() throws {
++        try exercise { f in
++            _ = try f.boundary()
++            let (source, result) = try f.publishSynthetic()
++            let inputCopy = f.root.appendingPathComponent("unrelated-source-name.MOV")
++            let outputCopy = f.root.appendingPathComponent("unrelated-output-name.mp4")
++            try FileManager.default.copyItem(at: source, to: inputCopy)
++            try FileManager.default.copyItem(at: result, to: outputCopy)
++            let totals = try RecoveryService(store: f.store, folder: f.root, inspector: f.inspector).totals()
++            let publisher = SafePublisher(store: f.store, folder: f.root, inspector: f.inspector)
++            let publications = try publisher.publications()
++            let report = try f.ready(f.service())
++            f.diagnose(report, source, .restoredSource)
++            f.diagnose(report, result, .ownResult)
++            f.diagnose(report, inputCopy, .restoredSource)
++            f.diagnose(report, outputCopy, .ownResult)
++            for url in [inputCopy, outputCopy] {
++                let diagnosis = try XCTUnwrap(report.diagnoses.first { $0.source == url })
++                XCTAssertEqual(diagnosis.version, try f.version(url))
++            }
++            XCTAssertTrue(try f.jobs().isEmpty)
++            XCTAssertEqual(try publisher.publications(), publications)
++            XCTAssertEqual(try RecoveryService(store: f.store, folder: f.root, inspector: f.inspector).totals(), totals)
++        }
++    }
++
++    func testRealRecoveryClassifiesCopiesByDurablePublicationEvidence() throws {
++        try exercise { f in
++            let (source, result) = try f.publishSynthetic()
++            let inputCopy = f.root.appendingPathComponent("restored.MOV")
++            let outputCopy = f.root.appendingPathComponent("renamed-output.MP4")
++            try FileManager.default.copyItem(at: source, to: inputCopy)
++            try FileManager.default.copyItem(at: result, to: outputCopy)
++            let reopened = try Store(url: f.database)
++            let recovery = RecoveryService(store: reopened, folder: f.root, inspector: f.inspector)
++            let input = try f.version(inputCopy), output = try f.version(outputCopy)
++            XCTAssertNotEqual(input.identity, try f.version(source).identity)
++            XCTAssertNotEqual(output.identity, try f.version(result).identity)
++            XCTAssertEqual(try recovery.classify(source: inputCopy, version: input), .restoredSource)
++            XCTAssertEqual(try recovery.classify(source: outputCopy, version: output), .ownResult)
++            let holding = try f.env.file("held-original.m4v")
++            let returned = f.root.appendingPathComponent("returned-with-another-name.mov")
++            let identity = try f.version(source).identity
++            try FileManager.default.moveItem(at: source, to: holding)
++            try FileManager.default.moveItem(at: holding, to: returned)
++            let returnedVersion = try f.version(returned)
++            XCTAssertEqual(returnedVersion.identity, identity)
++            XCTAssertEqual(try recovery.classify(source: returned, version: returnedVersion), .restoredSource)
++            let novel = try f.add("genuine-arrival.m4v", seed: "not-a-known-copy")
++            XCTAssertEqual(try recovery.classify(source: novel, version: f.version(novel)), .source)
++            XCTAssertEqual(try recovery.totals().count, 1)
++        }
++    }
++
++    func testRealInspectorRequiresFiveSecondsAndCachesUnchangedContent() throws {
++        try exercise { f in
++            let file = try f.add("stable.MOV", seed: "stable-content", old: true)
++            XCTAssertNil(try f.inspector.inspect(file, in: f.root, now: f.now))
++            f.now.addTimeInterval(4.999)
++            XCTAssertNil(try f.inspector.inspect(file, in: f.root, now: f.now))
++            XCTAssertEqual(f.reads, 0)
++            f.now.addTimeInterval(0.002)
++            let ready = try XCTUnwrap(f.inspector.inspect(file, in: f.root, now: f.now))
++            let reads = f.reads
++            XCTAssertGreaterThan(reads, 0)
++            for _ in 0..<10 {
++                f.now.addTimeInterval(10)
++                XCTAssertEqual(try f.inspector.inspect(file, in: f.root, now: f.now), ready)
++            }
++            XCTAssertEqual(f.reads, reads)
++        }
++    }
++
++    func testRealInspectorDefersOpenAndUnknownWriterDespiteOldDates() throws {
++        try exercise { f in
++            let file = try f.add("still-writing.mov", seed: "open-writer", old: true)
++            for state in [SourceInspector.WriterState.writing, .unknown] {
++                f.writer = state
++                for _ in 0..<3 {
++                    f.now.addTimeInterval(1000)
++                    XCTAssertNil(try f.inspector.inspect(file, in: f.root, now: f.now))
++                }
++            }
++            XCTAssertEqual(f.reads, 0)
++            f.writer = .closed
++            XCTAssertNil(try f.inspector.inspect(file, in: f.root, now: f.now))
++            f.now.addTimeInterval(5)
++            XCTAssertNotNil(try f.inspector.inspect(file, in: f.root, now: f.now))
++        }
++    }
++
++    func testRealInspectorClockRollbackRestartsStabilityWithoutEarlyHashing() throws {
++        try exercise { f in
++            let file = try f.add("clock.m4v", seed: "clock-input")
++            XCTAssertNil(try f.inspector.inspect(file, in: f.root, now: f.now))
++            f.now.addTimeInterval(-100)
++            XCTAssertNil(try f.inspector.inspect(file, in: f.root, now: f.now))
++            f.now.addTimeInterval(4.999)
++            XCTAssertNil(try f.inspector.inspect(file, in: f.root, now: f.now))
++            XCTAssertEqual(f.reads, 0)
++            f.now.addTimeInterval(0.002)
++            XCTAssertNotNil(try f.inspector.inspect(file, in: f.root, now: f.now))
++        }
++    }
++
++    func testConstructionDoesNotObserveHashOrAdmitAnything() throws {
++        try exercise { f in
++            _ = try f.add("unselected.mov", seed: "no-consent")
++            _ = f.service()
++            XCTAssertEqual(f.writerChecks, 0)
++            XCTAssertEqual(f.reads, 0)
++            XCTAssertTrue(try f.jobs().isEmpty)
++        }
++    }
++}
+diff --git a/macOS/LessSizeTests/Contracts/FolderContractTests.swift b/macOS/LessSizeTests/Contracts/FolderContractTests.swift
+--- a/macOS/LessSizeTests/Contracts/FolderContractTests.swift
++++ b/macOS/LessSizeTests/Contracts/FolderContractTests.swift
+@@ -139,3 +139,186 @@
+         try body(external, destination)
+     }
+ }
++
++// T023 uses the real socket handlers. It does not seed undocumented Store keys.
++// Wire arguments: connect {path}, enable {folderID, confirmNew?, confirmCatchUp?},
++// disable {folderID}. Mutation requests carry the latest expectedRevision.
++// T024: status.folder exposes folderID, baselineID, autoEnabled, and paused.
++// T026: add owner injection for observer registration and engine FolderPreflight.
++// LoginService tests below cover only the existing registration adapter.
++// T027 needs a client presentation seam keyed by a trustworthy baselineID:
++// new: «Существующие файлы останутся без изменений» / confirmNew=true.
++// known: «После включения обработаем видео, поступившие с последнего наблюдения» / confirmCatchUp=true.
++// Warning rendering, one enable action, and approval navigation remain blocked on that seam.
++// An old snapshotID or existing-files consent cannot substitute for baselineID.
++final class FolderActivationContractTests: XCTestCase {
++    private func request(_ fixture: UnifiedEngineFixture, _ command: String,
++                         _ arguments: [String: EngineValue]) throws -> EngineResponse {
++        let revision = try fixture.status().revision
++        return try fixture.client.send(EngineRequest(requestID: UUID(), command: command,
++                                                     arguments: arguments, expectedRevision: revision))
++    }
++
++    private func connect(_ fixture: UnifiedEngineFixture) throws -> String? {
++        let folder = try fixture.environment.file("activation-folder")
++        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
++        try fixture.environment.write(Data("synthetic existing video".utf8),
++                                      to: folder.appendingPathComponent("existing.mov"))
++        let before = try fixture.status()
++        let response = try request(fixture, "folder connect", ["path": .string(folder.path)])
++        XCTAssertNil(response.error, "T027 must dispatch folder connect through EngineServer")
++        guard case .string(let id) = response.data?["folderID"] else {
++            XCTFail("folder connect must return a stable folderID")
++            return nil
++        }
++        let after = try fixture.status()
++        XCTAssertEqual(after.data?["folder"]?["folderID"], .string(id))
++        XCTAssertEqual(after.data?["folder"]?["baselineID"], .null)
++        XCTAssertEqual(after.data?["folder"]?["autoEnabled"], .bool(false))
++        XCTAssertEqual(after.data?["queue"], before.data?["queue"])
++        XCTAssertTrue(fixture.environment.systemCalls.isEmpty)
++        return id
++    }
++
++    private func assertUnchanged(_ fixture: UnifiedEngineFixture, since before: EngineResponse,
++                                 file: StaticString = #filePath, line: UInt = #line) throws {
++        let after = try fixture.status()
++        XCTAssertEqual(after.revision, before.revision, file: file, line: line)
++        XCTAssertEqual(after.data, before.data, "Rejected activation must preserve the boundary and queue", file: file, line: line)
++        XCTAssertTrue(fixture.environment.systemCalls.isEmpty, file: file, line: line)
++        XCTAssertTrue(fixture.environment.processes.calls.isEmpty, file: file, line: line)
++    }
++
++    func testConnectDoesNotCreateBoundaryOrEnableObservation() throws {
++        let fixture = try UnifiedEngineFixture()
++        let owner = try fixture.start()
++        defer { owner.stop() }
++        _ = try connect(fixture)
++    }
++
++    private func rejectedConsent(known: Bool) throws {
++        let fixture = try UnifiedEngineFixture()
++        let owner = try fixture.start()
++        defer { owner.stop() }
++        guard let id = try connect(fixture) else { return }
++        if known {
++            let enabled = try request(fixture, "folder enable", ["folderID": .string(id), "confirmNew": .bool(true)])
++            XCTAssertNil(enabled.error)
++            guard enabled.error == nil else { return }
++            let disabled = try request(fixture, "folder disable", ["folderID": .string(id)])
++            XCTAssertNil(disabled.error)
++            guard disabled.error == nil else { return }
++        }
++        let before = try fixture.status()
++        let wrong = known ? "confirmNew" : "confirmCatchUp"
++        let invalid: [[String: EngineValue]] = [
++            [:], [wrong: .bool(true)],
++            ["confirmNew": .bool(true), "confirmCatchUp": .bool(true)],
++            ["confirmNew": .bool(false), "confirmCatchUp": .bool(false)]
++        ]
++        for flags in invalid {
++            var arguments = flags
++            arguments["folderID"] = .string(id)
++            let response = try request(fixture, "folder enable", arguments)
++            XCTAssertEqual(response.error?.code, "CONSENT_REQUIRED", "known=\(known), flags=\(flags)")
++            XCTAssertNil(response.data)
++            try assertUnchanged(fixture, since: before)
++        }
++    }
++
++    func testNewFolderRejectsAbsentWrongBothAndFalseConfirmations() throws {
++        try rejectedConsent(known: false)
++    }
++
++    func testKnownFolderRejectsAbsentWrongBothAndFalseConfirmations() throws {
++        try rejectedConsent(known: true)
++    }
++
++    func testOneExplicitEnableCreatesBoundaryAndCatchUpKeepsIt() throws {
++        let fixture = try UnifiedEngineFixture()
++        let owner = try fixture.start()
++        defer { owner.stop() }
++        guard let id = try connect(fixture) else { return }
++        let first = try request(fixture, "folder enable", ["folderID": .string(id), "confirmNew": .bool(true)])
++        XCTAssertNil(first.error)
++        guard first.error == nil else { return }
++        let enabled = try fixture.status()
++        guard case .string(let baseline) = enabled.data?["folder"]?["baselineID"] else {
++            return XCTFail("Successful first enable must commit a baselineID")
++        }
++        XCTAssertFalse(baseline.isEmpty)
++        XCTAssertEqual(enabled.data?["queue"], .array([]), "Existing videos must remain excluded")
++        let disabled = try request(fixture, "folder disable", ["folderID": .string(id)])
++        XCTAssertNil(disabled.error)
++        guard disabled.error == nil else { return }
++        XCTAssertEqual(try fixture.status().data?["folder"]?["baselineID"], .string(baseline))
++        let again = try request(fixture, "folder enable", ["folderID": .string(id), "confirmCatchUp": .bool(true)])
++        XCTAssertNil(again.error)
++        XCTAssertEqual(try fixture.status().data?["folder"]?["baselineID"], .string(baseline))
++    }
++
++    func testEngineRechecksFolderAfterConnectInsteadOfTrustingClientAccess() throws {
++        let fixture = try UnifiedEngineFixture()
++        let owner = try fixture.start()
++        defer { owner.stop() }
++        guard let id = try connect(fixture) else { return }
++        let folder = try fixture.environment.file("activation-folder")
++        // Replace only the private fixture directory. A regular file cannot pass directory preflight.
++        try FileManager.default.removeItem(at: folder)
++        let sentinel = Data("not a directory".utf8)
++        try fixture.environment.write(sentinel, to: folder)
++        let before = try fixture.status()
++        let response = try request(fixture, "folder enable", ["folderID": .string(id), "confirmNew": .bool(true)])
++        XCTAssertNotNil(response.error, "Client-side success is not current engine access")
++        XCTAssertNotEqual(response.error?.code, "CONSENT_REQUIRED")
++        XCTAssertNotEqual(response.error?.code, "INVALID_ARGUMENT", "A valid enable must reach engine preflight")
++        try assertUnchanged(fixture, since: before)
++        XCTAssertEqual(try fixture.environment.read(folder), sentinel)
++    }
++
++    @MainActor
++    func testRegistrationRequiresApprovalIsNotEnabledAndDoesNotRepeatRegistration() async throws {
++        var registrations = 0
++        var saved: [LoginService.State] = []
++        let service = LoginService(state: .init(desiredEnabled: false, status: .notRegistered),
++            readStatus: { .requiresApproval }, register: { registrations += 1 },
++            unregister: { XCTFail("Enable must not unregister") }, save: { saved.append($0) })
++        try await service.setEnabled(true, consent: false)
++        XCTAssertEqual(registrations, 0)
++        XCTAssertTrue(saved.isEmpty)
++        try await service.setEnabled(true, consent: true)
++        XCTAssertEqual(registrations, 1)
++        XCTAssertEqual(service.state.status, .requiresApproval)
++        XCTAssertNotEqual(service.state.status, .enabled)
++        XCTAssertNil(service.state.error)
++        try await service.refreshStatus()
++        XCTAssertEqual(registrations, 1)
++        XCTAssertEqual(service.state.status, .requiresApproval)
++    }
++
++    @MainActor
++    func testRegistrationFailureRemainsSeparateFromApprovalAndCanRetry() async throws {
++        enum RegistrationFailure: Error { case denied }
++        var registrations = 0
++        var failures: [LoginService.State] = []
++        let service = LoginService(state: .init(desiredEnabled: false, status: .notRegistered),
++            readStatus: { .enabled }, register: {
++                registrations += 1
++                if registrations == 1 { throw RegistrationFailure.denied }
++            }, unregister: { XCTFail("Enable must not unregister") }, save: { _ in },
++            recordFailure: { failures.append($0) })
++        do {
++            try await service.setEnabled(true, consent: true)
++            XCTFail("Registration failure must reach the caller")
++        } catch RegistrationFailure.denied {}
++        XCTAssertEqual(registrations, 1)
++        XCTAssertEqual(failures.count, 1)
++        XCTAssertNotNil(service.state.error)
++        XCTAssertEqual(service.state.status, .notRegistered)
++        XCTAssertNotEqual(service.state.status, .requiresApproval)
++        try await service.setEnabled(true, consent: true)
++        XCTAssertEqual(registrations, 2)
++        XCTAssertEqual(service.state.status, .enabled)
++        XCTAssertNil(service.state.error)
++    }
++}
