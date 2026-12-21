@@ -55,7 +55,10 @@ cat > "$TMP/bin/launchctl" <<'STUB'
 #!/bin/bash
 set -eu
 printf '%s\n' "$*" >> "$SYSTEM_CALLS"
-case $1 in print) [[ -f $LOADED ]];; bootstrap) [[ -s $3 ]]; touch "$LOADED";; bootout) rm "$LOADED";; *) exit 99;; esac
+case $1 in print)
+  [[ ${FAKE_LAUNCHCTL:-ok} != fail ]] || exit 1
+  [[ -f $LOADED ]] || { echo 'Could not find service "com.user.less_size" in domain for user gui' >&2; exit 1; };;
+  bootstrap) [[ -s $3 ]]; touch "$LOADED";; bootout) rm "$LOADED";; *) exit 99;; esac
 STUB
 cat > "$TMP/bin/defaults" <<'STUB'
 #!/bin/bash
@@ -76,11 +79,33 @@ new_mov() { printf '%1024s\n' 'fake mov' > "$1"; touch -t 202001010000 "$1"; }
 rejected() { local code=0; "$@" || code=$?; [[ $code != 0 ]] || fail "команда должна вернуть ошибку: $*"; }
 retained() { [[ -s $1 && ! -e ${1%.*}.mp4 && ! -s $TRASHED ]] || fail "оригинал должен остаться без MP4: $1"; }
 
+check_status() {
+  local json; json=$("$CLI" status)
+  printf '%s' "$json" | /usr/bin/perl -MJSON::PP -MEncode=decode -e '
+    local $/; my $status = decode_json(<STDIN>);
+    die "wrong status: " . encode_json($status) unless $status->{auto} eq $ARGV[0]
+      && !!$status->{active} == $ARGV[1]
+      && (defined($status->{lastSuccess}) ? $status->{lastSuccess}{name} eq decode("UTF-8", $ARGV[2])
+        && $status->{lastSuccess}{beforeBytes} == 1025 && $status->{lastSuccess}{afterBytes} == 9
+        && $status->{lastSuccess}{finishedAt} =~ /Z$/ : $ARGV[2] eq "");
+  ' "$@"
+}
+check_status off 0 ''
+[[ ! -e "$HOME/Library/Application Support/less_size" ]]
+FAKE_LAUNCHCTL=fail check_status unknown 0 ''
 f="$TMP/default.mov"; new_mov "$f"; "$CLI" "$f"
 [[ ! -e $f && -s ${f%.*}.mp4 && $(cat "$TRASHED") == */default.mov ]]
 : > "$TRASHED"
 f="$TMP/keep.mov"; new_mov "$f"; LESS_SIZE_KEEP=1 "$CLI" "$f"
 [[ -s $f && -s ${f%.*}.mp4 && ! -s $TRASHED ]]
+check_status off 0 keep.mp4
+f="$TMP/обзор: \"экран\".mov"; new_mov "$f"; LESS_SIZE_KEEP=1 "$CLI" "$f"
+check_status off 0 'обзор: "экран".mp4'
+f="$TMP/status-trash-fail.mov"; new_mov "$f"
+rejected env FAKE_TRASH=fail "$CLI" "$f"
+check_status off 0 'обзор: "экран".mp4'
+: > "$TRASHED"
+
 
 # До публикации ни одна ошибка не должна вызывать trash — даже в пакетном режиме.
 for mode in fail pretend; do
@@ -115,9 +140,19 @@ f="$REC/concurrent.mov"; new_mov "$f"; : > "$CALLS"
 FAKE_ENCODE=pause "$CLI" "$f" & WORKER=$!
 for ((i=0;i<100;i++)); do [[ ! -e $GATE.ready ]] || break; /bin/sleep 0.05; done
 [[ -f $GATE.ready ]] || fail 'первый запуск не вошёл в кодировщик'
+check_status off 1 'обзор: "экран".mp4'
 rejected "$WATCHER"; [[ $(wc -l < "$CALLS") -eq 1 ]]
 touch "$GATE.go"; wait "$WORKER"; WORKER=''
 [[ ! -e $f && -s ${f%.*}.mp4 ]]
+state="$HOME/Library/Application Support/less_size"
+touch "$state/activity/job.stale"
+check_status off 0 concurrent.mp4
+touch "$LOADED"; check_status on 0 concurrent.mp4; rm "$LOADED"
+cp "$state/last-success.json" "$TMP/valid-status.json"
+printf '%s' '{invalid' > "$state/last-success.json"
+rejected "$CLI" status
+mv "$TMP/valid-status.json" "$state/last-success.json"
+
 : > "$TRASHED"
 f="$REC/agent-success.mov"; new_mov "$f"; "$WATCHER"
 [[ ! -e $f && -s ${f%.*}.mp4 && $(cat "$TRASHED") == */agent-success.mov ]]

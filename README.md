@@ -41,6 +41,23 @@ cd less_size
 ~/.local/bin/less_size *.mov
 ```
 
+## Значок в строке меню macOS
+
+LessSizeMenu — отдельное приложение. Оно не запускает и не останавливает автосжатие. Стандартный установщик устанавливает CLI и агент, но не меню.
+
+| Значок | Состояние |
+|---|---|
+| ![Скобки](macOS/LessSizeMenu/Icons.xcassets/LessSizeIdle.imageset/LessSizeIdle.png) | Ожидание записи |
+| ![Скобки с точкой](macOS/LessSizeMenu/Icons.xcassets/LessSizeCompressing.imageset/LessSizeCompressing.png) | Идёт сжатие |
+| ![Перечёркнутые скобки](macOS/LessSizeMenu/Icons.xcassets/LessSizeDisabled.imageset/LessSizeDisabled.png) | Автосжатие не работает |
+| ![Скобки со знаком вопроса](macOS/LessSizeMenu/Icons.xcassets/LessSizeUnknown.imageset/LessSizeUnknown.png) | Статус недоступен |
+
+Значок обновляется и при закрытом меню. По клику видны имя последнего успешно сжатого видео, два размера и время. Ошибки и пропуски этот результат не заменяют. Старые результаты из журнала не импортируются.
+
+Для локальной сборки нужен Swift с AppKit. Установите CLI из той же версии проекта. Выполните `./macOS/LessSizeMenu/build.sh`, скопируйте приложение из указанного каталога в «Программы» и откройте его. Перед заменой уже открытого меню закройте старый экземпляр приложения.
+
+[Предпросмотр значков](macOS/LessSizeMenu/Design/Preview.html) · [Спецификация меню](specs/002-unified-cli-menu/spec.md)
+
 ## Настройки
 
 Для ручного запуска используйте переменные окружения:
